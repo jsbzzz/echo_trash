@@ -840,7 +840,31 @@ class EchoPerceptionNode(Node):
         }
 
 
+def _maybe_reexec_in_perception_venv() -> None:
+    """시스템 /usr/bin/colcon 빌드로 /usr/bin/python3 shebang이 박힌 경우에도 인식 venv로 자동 전환."""
+    if os.environ.get("_ECHO_PERC_REEXEC") == "1":
+        return
+    import importlib.util
+
+    if importlib.util.find_spec("rfdetr") is not None and importlib.util.find_spec("torch") is not None:
+        return
+    candidates = []
+    env_py = os.environ.get("ECHO_YOLO_PY", "").strip()
+    if env_py:
+        candidates.append(Path(env_py).expanduser())
+    candidates.append(Path.home() / "venvs/yolo/bin/python")
+    candidates.append(Path.home() / "venvs/yolo/bin/python3")
+
+    cur = Path(sys.executable).resolve()
+    for cand in candidates:
+        if cand.is_file() and cand.resolve() != cur:
+            env = os.environ.copy()
+            env["_ECHO_PERC_REEXEC"] = "1"
+            os.execve(str(cand), [str(cand), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+
+
 def main(args=None) -> None:
+    _maybe_reexec_in_perception_venv()
     rclpy.init(args=args)
     node = EchoPerceptionNode()
     executor = MultiThreadedExecutor(num_threads=3)
