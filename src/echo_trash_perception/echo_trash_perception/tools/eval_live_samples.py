@@ -19,10 +19,7 @@ import cv2
 import numpy as np
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
-if str(REPO_ROOT / "src" / "echo_trash_perception") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "src" / "echo_trash_perception"))
-
+from echo_trash_perception.nodes.perception_node import REPO_ROOT  # noqa: E402
 from echo_trash_perception.perceptors.factory import create_perceptor  # noqa: E402
 
 COLORS = {

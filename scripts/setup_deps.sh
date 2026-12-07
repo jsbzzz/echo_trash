@@ -15,7 +15,7 @@ sudo apt-get update
 sudo apt-get install -y \
     ros-jazzy-navigation2 ros-jazzy-nav2-bringup ros-jazzy-nav2-mppi-controller \
     ros-jazzy-cv-bridge ros-jazzy-vision-msgs ros-jazzy-rqt-image-view ros-jazzy-rmw-fastrtps-cpp \
-    python3-colcon-common-extensions python3-venv python3-pip \
+    python3-colcon-common-extensions python3-venv python3-pip python3-pytest \
     python3-numpy python3-scipy python3-opencv python3-yaml python3-pil python3-matplotlib python3-tk
 
 echo "[2/3] 인식 노드 가상환경: ${VENV}"

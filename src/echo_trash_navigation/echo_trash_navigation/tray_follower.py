@@ -66,7 +66,9 @@ ODOM_TIMEOUT_S = 0.5
 
 def _load_spawn(rel: str, fallback):
     """config 파일의 SPAWN_ELEVATOR 를 읽음 (값은 한 곳에서만 관리). 못 읽으면 fallback."""
-    root = Path(__file__).resolve().parents[1]
+    from echo_trash_navigation.coords import find_repo_root
+
+    root = find_repo_root(Path(__file__).resolve())
     fp = root / rel
     try:
         sys.path.insert(0, str(root / "assets/robot/mobile_manipulator"))

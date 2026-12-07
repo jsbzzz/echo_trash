@@ -21,12 +21,10 @@ import cv2
 import numpy as np
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT / "navigation") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "navigation"))
-from go_to_bag import _arm_spawn, world_to_map  # noqa: E402
+from echo_trash_navigation.coords import _arm_spawn, find_repo_root, world_to_map  # noqa: E402
 
-MAP_YAML = REPO_ROOT / "navigation/maps/corridor.yaml"
+REPO_ROOT = find_repo_root(Path(__file__).resolve())
+MAP_YAML = REPO_ROOT / "src/echo_trash_navigation/maps/corridor.yaml"
 TARGET_JSON = REPO_ROOT / "assets/robot/mobile_manipulator/test_results/nav_bag_target.json"
 
 

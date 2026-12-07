@@ -52,7 +52,7 @@ DEFAULT_LABELS_TOPIC = "/arm_robot/wrist_camera/instance_seg_labels"
 DEFAULT_AUTO_INTERVAL_S = 2.0
 MIN_MASK_AREA_PX = 30
 MAX_STAMP_DIFF_S = 0.25
-REPO_ROOT = Path(__file__).resolve().parents[4]
+from echo_trash_perception.nodes.perception_node import REPO_ROOT  # noqa: E402
 
 TARGET_CLASSES = ("trash_bag", "parcel_box", "fire_extinguisher", "bicycle")
 CLASS_TO_ID = {c: i for i, c in enumerate(TARGET_CLASSES)}

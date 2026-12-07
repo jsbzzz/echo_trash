@@ -13,8 +13,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import List
 
-_THIS = Path(__file__).resolve()
-REPO_ROOT = _THIS.parents[4]
+from echo_trash_navigation.coords import find_repo_root  # noqa: E402
+
+REPO_ROOT = find_repo_root(Path(__file__).resolve())
 
 
 @dataclass

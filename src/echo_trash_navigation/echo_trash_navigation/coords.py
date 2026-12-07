@@ -17,12 +17,18 @@ from typing import Tuple
 
 
 def find_repo_root(start: Path | None = None) -> Path:
-    """저장소 최상위 루트(`echo_trash/`)를 절대경로 하드코딩 없이 탐색한다."""
+    """저장소 최상위 루트(`echo_trash/`)를 symlink/일반 install 무관하게 탐색한다."""
+    env_root = os.environ.get("ECHO_TRASH_ROOT", "").strip()
+    if env_root:
+        ep = Path(env_root).expanduser().resolve()
+        if (ep / "assets").is_dir() and (ep / "src").is_dir():
+            return ep
     here = (start or Path(__file__).resolve()).parent
-    for p in (here, *here.parents):
+    cwd = Path.cwd().resolve()
+    for p in (here, *here.parents, cwd, *cwd.parents):
         if (p / "assets").is_dir() and (p / "src").is_dir():
             return p
-    return here.parents[2]
+    return here.parents[min(2, len(here.parents) - 1)]
 
 
 ROOT = find_repo_root()

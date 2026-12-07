@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+from echo_trash_manipulation.vision_pick.config import REPO_ROOT, VisionPickConfig  # noqa: E402
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
@@ -41,7 +41,6 @@ from echo_trash_manipulation.vision_pick.base_positioning import (  # noqa: E402
     compute_cmd_vel,
     plan_amr_base_goal,
 )
-from echo_trash_manipulation.vision_pick.config import VisionPickConfig  # noqa: E402
 from echo_trash_manipulation.vision_pick.experiment_logger import ExperimentLogger  # noqa: E402
 from echo_trash_manipulation.vision_pick.grasp_pose_estimator import (  # noqa: E402
     estimate_grasp_single_frame,
@@ -63,7 +62,7 @@ from echo_trash_manipulation.vision_pick.tests.test_m2_m3_multibag import (  # n
     setup_base_scene,
     spawn_bag_and_observe,
 )
-from src.part3_perception.vision_pick.transforms import invert_se3  # noqa: E402
+from echo_trash_manipulation.vision_pick.transforms import invert_se3  # noqa: E402
 
 
 def _sync_all_pkg(host: str, port: int) -> None:

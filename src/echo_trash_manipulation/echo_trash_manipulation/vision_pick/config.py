@@ -13,7 +13,21 @@ from pathlib import Path
 from typing import Tuple
 
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+def _find_repo_root(start: Path) -> Path:
+    import os
+    env_root = os.environ.get("ECHO_TRASH_ROOT", "").strip()
+    if env_root:
+        ep = Path(env_root).expanduser().resolve()
+        if (ep / "models").is_dir() and (ep / "assets").is_dir():
+            return ep
+    cwd = Path.cwd().resolve()
+    for p in (start, *start.parents, cwd, *cwd.parents):
+        if (p / "models").is_dir() and (p / "assets").is_dir():
+            return p
+    return start.parents[min(4, len(start.parents) - 1)]
+
+
+REPO_ROOT = _find_repo_root(Path(__file__).resolve())
 
 
 @dataclass(frozen=True)

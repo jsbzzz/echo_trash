@@ -2,5 +2,7 @@
 #   venv 는 --system-site-packages 로 만들어야 함 (시스템 ROS 2 의 rclpy·cv_bridge·numpy 를 그대로 씀)
 #   torch·torchvision·supervision·transformers 는 아래 두 패키지가 같이 설치함 (검증: torch 2.15, torchvision 0.29)
 #   경로를 바꾸려면 ECHO_YOLO_PY=<venv>/bin/python 으로 런치 실행
+# ROS 2 Jazzy colcon build --symlink-install 호환성 유지 (setuptools>=80에서 develop 제거됨)
+setuptools<80
 rfdetr==1.12.1
 ultralytics==8.4.222

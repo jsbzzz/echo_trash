@@ -27,14 +27,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from src.part3_perception.vision_pick.config import PerceptionConfig  # noqa: E402
-from src.part3_perception.vision_pick.perception_rfdetr import create_perceptor  # noqa: E402
-from src.part3_perception.vision_pick.perception_yolo import SegmentationResult  # noqa: E402
-from src.part3_perception.vision_pick.sensor_interface import SensorFrame  # noqa: E402
+from echo_trash_manipulation.vision_pick.config import REPO_ROOT, PerceptionConfig  # noqa: E402
+from echo_trash_manipulation.vision_pick.perception_rfdetr import create_perceptor  # noqa: E402
+from echo_trash_manipulation.vision_pick.perception_yolo import SegmentationResult  # noqa: E402
+from echo_trash_manipulation.vision_pick.sensor_interface import SensorFrame  # noqa: E402
 
 
 def render_segmentation_overlay(

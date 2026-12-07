@@ -36,15 +36,9 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
 
-_THIS = Path(__file__).resolve()
-REPO_ROOT = _THIS.parents[4]
-_PKG_PARENT = _THIS.parents[2]
-for _p in (str(REPO_ROOT), str(_PKG_PARENT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
 from common_interfaces.srv import InferPerception  # noqa: E402
 from echo_trash_perception.nodes.perception_node import (  # noqa: E402
+    REPO_ROOT,
     SRV_INFER,
     TOPIC_DEBUG_OUT,
     TOPIC_DEPTH,

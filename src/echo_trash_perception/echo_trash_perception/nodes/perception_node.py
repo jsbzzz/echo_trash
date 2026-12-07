@@ -42,9 +42,21 @@ from std_msgs.msg import Header
 from std_srvs.srv import Trigger
 from vision_msgs.msg import Detection3DArray
 
-# 저장소 루트 및 패키지 경로 확보 (직접 실행 / venv 실행 공용)
+# 저장소 루트 및 패키지 경로 확보 (symlink / 일반 colcon install / venv 실행 공용)
+def _find_repo_root(start: Path) -> Path:
+    env_root = os.environ.get("ECHO_TRASH_ROOT", "").strip()
+    if env_root:
+        p = Path(env_root).expanduser().resolve()
+        if (p / "models" / "registry.yaml").is_file():
+            return p
+    for cand in (start, *start.parents, Path.cwd().resolve(), *Path.cwd().resolve().parents):
+        if (cand / "models" / "registry.yaml").is_file():
+            return cand
+    return start.parents[min(4, len(start.parents) - 1)]
+
+
 _THIS = Path(__file__).resolve()
-REPO_ROOT = _THIS.parents[4]
+REPO_ROOT = _find_repo_root(_THIS)
 _PKG_PARENT = _THIS.parents[2]
 for _p in (str(REPO_ROOT), str(_PKG_PARENT)):
     if _p not in sys.path:
@@ -718,16 +730,10 @@ class EchoPerceptionNode(Node):
         conf_min = float(req.get("conf_threshold", self.conf_threshold))
         target_radius_m = float(req.get("target_radius_m", 0.25))
 
-        try:
-            from echo_trash_manipulation.vision_pick.config import VisionPickConfig
-            from echo_trash_manipulation.vision_pick.frame_io import load_frames, save_segs
-            from echo_trash_manipulation.vision_pick.perception_yolo import extract_segmentation_points
-            from echo_trash_manipulation.vision_pick.transforms import transform_points
-        except ImportError:
-            from src.part3_perception.vision_pick.config import VisionPickConfig
-            from src.part3_perception.vision_pick.frame_io import load_frames, save_segs
-            from src.part3_perception.vision_pick.perception_yolo import extract_segmentation_points
-            from src.part3_perception.vision_pick.transforms import transform_points
+        from echo_trash_manipulation.vision_pick.config import VisionPickConfig
+        from echo_trash_manipulation.vision_pick.frame_io import load_frames, save_segs
+        from echo_trash_manipulation.vision_pick.perception_yolo import extract_segmentation_points
+        from echo_trash_manipulation.vision_pick.transforms import transform_points
 
         cfg = VisionPickConfig().perception
         frames = load_frames(frames_file)

@@ -10,12 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-_THIS = Path(__file__).resolve()
-REPO_ROOT = _THIS.parents[4]
-_PKG_PARENT = _THIS.parents[2]
-for _p in (str(REPO_ROOT), str(_PKG_PARENT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+from echo_trash_manipulation.vision_pick.config import REPO_ROOT  # noqa: E402
 
 from echo_trash_manipulation.planners import GRASP_PLANNERS, create_grasp_planner  # noqa: E402
 from echo_trash_manipulation.planners import depth_3d_pca as _d3p  # noqa: E402
