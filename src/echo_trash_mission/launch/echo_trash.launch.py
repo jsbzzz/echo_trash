@@ -116,6 +116,7 @@ def _launch(context):
             env[key] = g(arg).strip()
 
     backend = g("backend").strip().lower() or "legacy"
+    env["ECHO_BACKEND"] = backend
     use_sim_time = _true(g("use_sim_time"))
     if backend not in ("ros2", "legacy"):
         return [LogInfo(msg=f"인자 오류: backend={backend} (ros2|legacy)"),

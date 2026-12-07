@@ -34,6 +34,11 @@ TOPIC_ARM_TRAJ = "/arm_robot/arm_controller/joint_trajectory"
 TOPIC_GRIPPER_CMD = "/arm_robot/gripper_controller/commands"
 SRV_RESET_SCENE = "/sim/reset_scene"
 SRV_PRESS_PREFIX = "/sim/press_button"
+SRV_DISABLE_INTERLOCK = "/sim/tray/disable_interlock"
+SRV_ELEV_ARM_UPRIGHT = "/sim/elevator/arm_upright"
+SRV_ELEV_ARM_FOLD = "/sim/elevator/arm_fold"
+SRV_ELEV_RELEASE = "/sim/elevator/release"
+INTERLOCK_ATTR = "/World/tray_amr/steering_wheel_controller/load_interlock.inputs:enabled"
 PRESS_BUTTONS: Tuple[str, ...] = ("hall_upper", "hall_lower", "car")
 
 WRIST_CAM_PRIM = (
@@ -168,6 +173,11 @@ class IsaacRos2ArmBridge:
         self._press_req_btn: Optional[str] = None
         self._press_done_ev = threading.Event()
         self._press_result: Tuple[bool, str] = (True, "ok")
+        self._cmd_lock = threading.Lock()
+        self._pending_sim_cmd: Optional[str] = None
+        self._cmd_done_ev = threading.Event()
+        self._cmd_result: Tuple[bool, str] = (True, "ok")
+        self._arm_pose_waiting: bool = False
 
         if not rclpy.ok():
             rclpy.init()
@@ -180,6 +190,10 @@ class IsaacRos2ArmBridge:
         self._node.create_subscription(JointTrajectory, TOPIC_ARM_TRAJ, self._on_trajectory, 10)
         self._node.create_subscription(Float64MultiArray, TOPIC_GRIPPER_CMD, self._on_gripper_cmd, 10)
         self._node.create_service(Trigger, SRV_RESET_SCENE, self._on_reset_scene)
+        self._node.create_service(Trigger, SRV_DISABLE_INTERLOCK, lambda req, resp: self._on_sim_cmd("disable_interlock", resp, 10.0))
+        self._node.create_service(Trigger, SRV_ELEV_ARM_UPRIGHT, lambda req, resp: self._on_sim_cmd("arm_upright", resp, 30.0))
+        self._node.create_service(Trigger, SRV_ELEV_ARM_FOLD, lambda req, resp: self._on_sim_cmd("arm_fold", resp, 30.0))
+        self._node.create_service(Trigger, SRV_ELEV_RELEASE, lambda req, resp: self._on_sim_cmd("elev_release", resp, 10.0))
         for btn in PRESS_BUTTONS:
             self._node.create_service(
                 Trigger, f"{SRV_PRESS_PREFIX}/{btn}",
@@ -260,6 +274,78 @@ class IsaacRos2ArmBridge:
             resp.success = True
             resp.message = "bridge state cleared (no scene reset callback registered)"
         return resp
+
+    def _on_sim_cmd(self, cmd: str, resp, timeout_s: float = 20.0):
+        with self._cmd_lock:
+            self._pending_sim_cmd = cmd
+            self._cmd_done_ev.clear()
+        if self._cmd_done_ev.wait(timeout=timeout_s):
+            resp.success, resp.message = self._cmd_result
+        else:
+            resp.success = False
+            resp.message = f"sim_cmd({cmd}) timeout"
+        return resp
+
+    def _poll_sim_cmd(self) -> None:
+        """메인 스레드에서 인터록 해제 · 엘리베이터 승하차 팔 자세 · 제어기 해제 처리."""
+        import builtins
+
+        with self._cmd_lock:
+            cmd = self._pending_sim_cmd
+        if cmd is None:
+            return
+
+        if cmd == "disable_interlock":
+            try:
+                import omni.graph.core as og
+                og.Controller.attribute(INTERLOCK_ATTR).set(False)
+                val = og.Controller.attribute(INTERLOCK_ATTR).get()
+                self._cmd_result = (True, f"interlock={val}")
+            except Exception as exc:  # noqa: BLE001
+                self._cmd_result = (False, f"interlock error: {exc}")
+            with self._cmd_lock:
+                self._pending_sim_cmd = None
+            self._cmd_done_ev.set()
+            return
+
+        elev = getattr(builtins, "_elev_robot", None)
+        if elev is None:
+            self._cmd_result = (False, "elevator_robot not loaded")
+            with self._cmd_lock:
+                self._pending_sim_cmd = None
+            self._cmd_done_ev.set()
+            return
+
+        if cmd == "elev_release":
+            try:
+                elev.release()
+                self._cmd_result = (True, "elevator_robot released")
+            except Exception as exc:  # noqa: BLE001
+                self._cmd_result = (False, f"release error: {exc}")
+            with self._cmd_lock:
+                self._pending_sim_cmd = None
+            self._cmd_done_ev.set()
+            return
+
+        if cmd in ("arm_upright", "arm_fold"):
+            upright = cmd == "arm_upright"
+            if not self._arm_pose_waiting:
+                try:
+                    elev.set_arm_travel_pose(upright)
+                    self._arm_pose_waiting = True
+                except Exception as exc:  # noqa: BLE001
+                    self._cmd_result = (False, f"set_arm_travel_pose error: {exc}")
+                    with self._cmd_lock:
+                        self._pending_sim_cmd = None
+                    self._cmd_done_ev.set()
+                return
+            st = elev.presser.travel_pose_status()
+            if st.get("phase") == "done":
+                self._arm_pose_waiting = False
+                self._cmd_result = (True, f"arm_travel_pose(upright={upright}) done")
+                with self._cmd_lock:
+                    self._pending_sim_cmd = None
+                self._cmd_done_ev.set()
 
     def _on_press_button(self, which: str, _req, resp):
         with self._press_lock:
@@ -393,6 +479,7 @@ class IsaacRos2ArmBridge:
                 self._reset_done_ev.set()
             return
 
+        self._poll_sim_cmd()
         self._poll_elevator_press()
 
         self._sim_time_s += float(dt)

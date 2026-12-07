@@ -1017,13 +1017,16 @@ class Mission(Node):
     def _start_return(self, why):
         self._cancel_nav()
         self.navs["tray"].cancel()
-        try:   # 만재 인터록이 Tray cmd_vel 을 막고 있으므로 복귀 동안 끔 (로봇 모델 재빌드 없이 스위치만)
-            out = send_code("import omni.graph.core as og\n"
-                            f"og.Controller.attribute({INTERLOCK_ATTR!r}).set(False)\n"
-                            f"print('@@interlock', og.Controller.attribute({INTERLOCK_ATTR!r}).get())\n", self.host, self.port, timeout=10)
-            self.get_logger().info("적재 인터록 끔: " + next((l for l in out.splitlines() if l.startswith("@@")), out[-200:]))
-        except Exception as e:  # noqa: BLE001
-            self.get_logger().warn(f"인터록 끄기 실패 ({e}) → 만재면 Tray 가 안 움직일 수 있음")
+        if self._call_sim_trigger("/sim/tray/disable_interlock", timeout_s=3.0):
+            self.get_logger().info("적재 인터록 끔 (ROS 서비스 /sim/tray/disable_interlock)")
+        elif not self._is_ros_only():
+            try:   # 만재 인터록이 Tray cmd_vel 을 막고 있으므로 복귀 동안 끔 (레거시 소켓 폴백)
+                out = send_code("import omni.graph.core as og\n"
+                                f"og.Controller.attribute({INTERLOCK_ATTR!r}).set(False)\n"
+                                f"print('@@interlock', og.Controller.attribute({INTERLOCK_ATTR!r}).get())\n", self.host, self.port, timeout=10)
+                self.get_logger().info("적재 인터록 끔: " + next((l for l in out.splitlines() if l.startswith("@@")), out[-200:]))
+            except Exception as e:  # noqa: BLE001
+                self.get_logger().warn(f"인터록 끄기 실패 ({e}) → 만재면 Tray 가 안 움직일 수 있음")
         a, t = self.pose["arm"], self.pose["tray"]
         home = {"arm": (self.arm_return[0], self.arm_return[1], math.radians(self.arm_return[2])),
                 "tray": (self.tray_sp[0], self.tray_sp[1], math.radians(self.tray_sp[2]))}
@@ -1077,6 +1080,37 @@ class Mission(Node):
         self.get_logger().info(f"한 바퀴 끝 (바구니 비움, 적재 {self.weight:.2f} kg) → " + (f"남은 호출 {self.queue} 출동" if self.queue else "호출 대기"))
         self._set("IDLE")
 
+    def _is_ros_only(self) -> bool:
+        """표준 ROS 2 백엔드(run_echo_trash_sim.py)가 활성화돼 TCP 8226 소켓을 쓰지 않아야 하는지 판별."""
+        if os.environ.get("ECHO_BACKEND", "").strip().lower() == "ros2":
+            return True
+        cli = getattr(self, "_cli_sim_release", None)
+        if cli is None:
+            cli = self.create_client(Trigger, "/sim/elevator/release")
+            self._cli_sim_release = cli
+        return cli.service_is_ready()
+
+    def _call_sim_trigger(self, srv_name: str, timeout_s: float = 15.0) -> bool:
+        """표준 시뮬레이션 Trigger 서비스 호출 (성공 시 True, 미존재/실패 시 False)."""
+        clients = getattr(self, "_sim_trigger_clis", None)
+        if clients is None:
+            clients = {}
+            self._sim_trigger_clis = clients
+        cli = clients.get(srv_name)
+        if cli is None:
+            cli = self.create_client(Trigger, srv_name)
+            clients[srv_name] = cli
+        if not cli.wait_for_service(timeout_sec=min(1.5, timeout_s)):
+            return False
+        fut = cli.call_async(Trigger.Request())
+        t0 = time.time()
+        while not fut.done() and (time.time() - t0) < timeout_s:
+            rclpy.spin_once(self, timeout_sec=0.05)
+        if not fut.done():
+            return False
+        res = fut.result()
+        return bool(res.success)
+
     # --- 엘리베이터 → B1 배출 → 2층 (12-01) ------------------------------------------
     def _start_elevator(self):
         """순서표: ('isaac', 코드) / ('elev', 층) 문 열림 대기 / ('drive', 로봇, [(x, y, yaw_deg) ...]) / ('wait', s) / ('amcl',)"""
@@ -1087,8 +1121,11 @@ class Mission(Node):
         # 단독 엘리베이터 시험은 시작 자리에서, 수거 미션은 간격을 띄운 복귀 자리에서 출발한다.
         arm_approach_y = a2[1] if self.elevator_only else self.arm_return[1]
         fp = str(ELEV_SCRIPT.resolve())
+        ros_only = self._is_ros_only()
         self.eseq = [
-            ("isaac", f"__file__ = {fp!r}\nexec(compile(open({fp!r}, encoding='utf-8').read(), {fp!r}, 'exec'), globals())\n"),
+            *([] if ros_only else [
+                ("isaac", f"__file__ = {fp!r}\nexec(compile(open({fp!r}, encoding='utf-8').read(), {fp!r}, 'exec'), globals())\n"),
+            ]),
             # 12-02: 복귀는 Nav2 도착 허용 오차로 끝나 Tray 가 6° 틀어져 섬 → 뒤 모서리가 Arm 버튼 앞 옆걸음 줄에 튀어나와
             #   Arm 이 0.30 m 남기고 걸려 시간 초과 (여유 몇 cm). → 버튼 가기 전에 Tray 를 시작 자리에 cmd_vel 정렬 (2 cm / 2°)
             ("drive", "tray", [(t2[0], t2[1], t2[2])]),
@@ -1123,7 +1160,7 @@ class Mission(Node):
             ("drive", "arm", [(ELEV_X, ARM_IN_CAR_Y, 180.0), (ELEV_X, a2[1], 180.0), (a2[0], a2[1], a2[2])]),
             ("arm_pose", False),  # 2층 주차가 끝나면 다음 수거를 할 주행 자세로 복귀
             ("drive", "tray", [(ELEV_X, t2[1], 180.0), (t2[0], t2[1], t2[2])]),
-            ("isaac", "import builtins\nbuiltins._elev_robot.release()\n"),
+            ("elev_release",) if ros_only else ("isaac", "import builtins\nbuiltins._elev_robot.release()\n"),
             ("amcl",),
         ]
         self.ei, self.e_t0, self.e_wp = 0, self._now(), 0
@@ -1236,6 +1273,10 @@ class Mission(Node):
                 self.get_logger().error(f"[ADMIN_ALERT] 버튼 {step[1]} 누르기 실패: {pr.get('msg')} → 정지"); self._set("HALT")
             elif now - self.e_t0 > PRESS_TIMEOUT_S:
                 self.get_logger().error(f"[ADMIN_ALERT] 버튼 {step[1]} 누르기 시간 초과 ({pr}) → 정지"); self._set("HALT")
+        elif kind == "elev_release":
+            ok = self._call_sim_trigger("/sim/elevator/release", timeout_s=10.0)
+            self.get_logger().info(f"    엘리베이터 제어기 해제 (ROS): ok={ok}")
+            self._elev_next()
         elif kind == "amcl":
             self._reset_amcl()
             self._elev_next()
@@ -1255,6 +1296,16 @@ class Mission(Node):
                     self.e_wp += 1
 
     def _elev_arm_pose_tick(self, now, upright):
+        if self._is_ros_only():
+            self._stop("arm")
+            srv = "/sim/elevator/arm_upright" if upright else "/sim/elevator/arm_fold"
+            ok = self._call_sim_trigger(srv, timeout_s=ARM_TRAVEL_POSE_TIMEOUT_S)
+            if ok:
+                self._elev_next()
+            else:
+                self.get_logger().error(f"[ADMIN_ALERT] 승하차 팔 자세 서비스 실패 ({srv}) → 정지")
+                self._set("HALT")
+            return
         starting = self.e_wp == 0
         if not starting and now - self._e_poll < ELEV_POLL_S:
             return
