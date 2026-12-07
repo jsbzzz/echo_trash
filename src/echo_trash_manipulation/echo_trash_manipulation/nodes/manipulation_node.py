@@ -20,12 +20,15 @@ import json
 import math
 import threading
 import time
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import rclpy
+from common_interfaces.action import PressButton
 from common_interfaces.srv import DetectTrash, PickTrash
 from geometry_msgs.msg import PointStamped
+from rclpy.action import ActionServer, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
@@ -61,6 +64,9 @@ from echo_trash_manipulation.nodes.arm_ros_interface import (
 )
 from echo_trash_manipulation.vision_pick.base_positioning import plan_amr_base_goal
 from echo_trash_manipulation.vision_pick.config import VisionPickConfig
+from echo_trash_manipulation.vision_pick.grasp_pose_estimator import (
+    build_pitched_2fgp20_rotation,
+)
 from echo_trash_manipulation.vision_pick.kinematics_ik import (
     CollisionChecker,
     M0609Kinematics,
@@ -70,11 +76,18 @@ from echo_trash_manipulation.vision_pick.motion_controller import (
     plan_pick_trajectory,
 )
 
-# 파지 힘 유지 및 트레이 적재 상수
+# 파지 힘 유지 및 트레이 적재 상수 (isaac_pick_job.py 검증 규격 동일)
 BAG_CLASS = "trash_bag"
 FORCE_HOLD_MIN_N = 65.0
 SLIDE_MAX_M = 0.118
 SLIDE_STEP_M = 0.008
+SCAN_JOINTS_DEG: Tuple[float, ...] = (0.0, -25.0, 105.0, 0.0, 55.0, 180.0)  # Pre-Stop 문 앞 구역 대각선 스캔 자세
+TRAY_SLOTS_AL: Tuple[Tuple[float, float], ...] = ((0.15, 0.105), (0.15, -0.105), (0.12, 0.0))
+DROP_Z_W: Tuple[float, ...] = (0.98, 0.92, 0.86)
+DROP_PITCH_DEG: Tuple[float, ...] = (70.0, 58.0, 48.0, 38.0, 90.0)
+ACT_PRESS_BUTTON = "/echo_trash/press_button"
+PRESS_BUTTONS: Tuple[str, ...] = ("hall_upper", "hall_lower", "car")
+SRV_SIM_PRESS_PREFIX = "/sim/press_button"
 DROP_JOINTS_DEG: Tuple[Tuple[float, ...], ...] = (
     (90.0, 15.0, 75.0, 0.0, 90.0, 0.0),
     (80.0, 20.0, 70.0, 0.0, 90.0, 0.0),
@@ -87,11 +100,17 @@ class EchoManipulationNode(Node):
 
     def __init__(self, cfg: Optional[VisionPickConfig] = None) -> None:
         super().__init__("echo_trash_manipulation_node")
-        self.cfg = cfg or VisionPickConfig()
+        base_cfg = cfg or VisionPickConfig()
+        # 실기·시뮬 경계 거리 파지를 위해 3단계 pitch_fallback(90->75->60도) 기본 활성화
+        self.cfg = replace(
+            base_cfg,
+            motion=replace(base_cfg.motion, approach_mode="pitch_fallback"),
+        )
         self._cb_group = ReentrantCallbackGroup()
 
         # ROS 2 파라미터
         self.declare_parameter("base_frame", "arm_base_link")
+        self.declare_parameter("tray_frame", "tray_robot/base_link")
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("joint_tol_rad", 0.05)
         self.declare_parameter("move_timeout_s", 10.0)
@@ -99,6 +118,7 @@ class EchoManipulationNode(Node):
         self.declare_parameter("sim_poll_dt_s", 0.04)
 
         self.base_frame = str(self.get_parameter("base_frame").value).strip() or "arm_base_link"
+        self.tray_frame = str(self.get_parameter("tray_frame").value).strip() or "tray_robot/base_link"
         self.map_frame = str(self.get_parameter("map_frame").value).strip() or "map"
         self.joint_tol_rad = float(self.get_parameter("joint_tol_rad").value)
         self.move_timeout_s = float(self.get_parameter("move_timeout_s").value)
@@ -149,12 +169,18 @@ class EchoManipulationNode(Node):
             qos_profile_sensor_data, callback_group=self._cb_group,
         )
 
-        # 인지 트리거 서비스 클라이언트
+        # 인지 트리거 & 시뮬 엘리베이터 버튼 서비스 클라이언트
         self._cli_trigger = self.create_client(
             Trigger, SRV_PERCEPTION_TRIGGER, callback_group=self._cb_group,
         )
+        self._cli_press = {
+            btn: self.create_client(
+                Trigger, f"{SRV_SIM_PRESS_PREFIX}/{btn}", callback_group=self._cb_group,
+            )
+            for btn in PRESS_BUTTONS
+        }
 
-        # 상위 미션 서비스 서버 (기존 ICD 100% 호환)
+        # 상위 미션 서비스 & 액션 서버 (기존 ICD 100% 호환)
         self._srv_detect = self.create_service(
             DetectTrash, SRV_DETECT_TRASH, self._handle_detect_trash,
             callback_group=self._cb_group,
@@ -165,6 +191,12 @@ class EchoManipulationNode(Node):
         )
         self._srv_stow = self.create_service(
             Trigger, SRV_STOW_ARM, self._handle_stow_arm,
+            callback_group=self._cb_group,
+        )
+        self._act_press = ActionServer(
+            self, PressButton, ACT_PRESS_BUTTON,
+            execute_callback=self._handle_press_button,
+            goal_callback=lambda goal: GoalResponse.ACCEPT if goal.button in PRESS_BUTTONS else GoalResponse.REJECT,
             callback_group=self._cb_group,
         )
 
@@ -238,6 +270,17 @@ class EchoManipulationNode(Node):
         msg.data = [s, -s]
         self._pub_grip.publish(msg)
 
+    @staticmethod
+    def _unwrap_to_nearest(q_tgt: np.ndarray, q_ref: np.ndarray) -> np.ndarray:
+        """1축·6축 ±2pi 최단 경로 정규화 (+180° <-> -180° 360° 헛돌기 방지)."""
+        out = np.asarray(q_tgt, dtype=np.float64).copy()
+        for j in (0, 5):
+            cands = [out[j] + k * 2.0 * math.pi for k in (-1, 0, 1)]
+            valid = [a for a in cands if abs(a) <= 2.0 * math.pi]
+            if valid:
+                out[j] = min(valid, key=lambda a: abs(a - float(q_ref[j])))
+        return out
+
     def _move_arm_waypoints(
         self,
         waypoints: Sequence[Sequence[float]],
@@ -255,12 +298,19 @@ class EchoManipulationNode(Node):
             return True, False, current_slide_m
 
         q_start = self._get_arm_q()
+        norm_wps: List[np.ndarray] = []
+        ref = q_start
+        for wp in waypoints:
+            q_n = self._unwrap_to_nearest(np.asarray(wp, dtype=np.float64), ref)
+            norm_wps.append(q_n)
+            ref = q_n
+
         traj = build_joint_trajectory_msg(
-            DEFAULT_ARM_JOINTS, waypoints, vmax_rad_s=vmax_rad_s, q_start=q_start
+            DEFAULT_ARM_JOINTS, norm_wps, vmax_rad_s=vmax_rad_s, q_start=q_start
         )
         self._pub_traj.publish(traj)
 
-        q_goal = np.asarray(waypoints[-1], dtype=np.float64)
+        q_goal = norm_wps[-1]
         deadline = time.monotonic() + self.move_timeout_s
         slide_cmd = current_slide_m
 
@@ -376,11 +426,29 @@ class EchoManipulationNode(Node):
             T_map_base,
         )[0]
         base_yaw_map = math.atan2(T_map_base[1, 0], T_map_base[0, 0])
-        return {
-            "x": round(float(p_map[0]), 4),
-            "y": round(float(p_map[1]), 4),
-            "yaw": round(float(base_yaw_map + goal.amr_world_yaw_rad), 4),
-        }
+        yaw_map = float(base_yaw_map + goal.amr_world_yaw_rad)
+        # mission_runner는 월드 좌표계(x, y, yaw_deg)를 사용하므로 _arm_spawn 기준으로 변환
+        try:
+            from echo_trash_navigation.coords import _arm_spawn
+            sx, sy, syaw_deg = _arm_spawn()
+            c, s_ = math.cos(math.radians(syaw_deg)), math.sin(math.radians(syaw_deg))
+            wx = sx + c * float(p_map[0]) - s_ * float(p_map[1])
+            wy = sy + s_ * float(p_map[0]) + c * float(p_map[1])
+            wyaw_deg = math.degrees(yaw_map) + float(syaw_deg)
+            return {
+                "frame": "world",
+                "x": round(wx, 4),
+                "y": round(wy, 4),
+                "yaw": round(math.radians(wyaw_deg), 4),
+                "yaw_deg": round(wyaw_deg, 1),
+            }
+        except Exception:  # noqa: BLE001
+            return {
+                "x": round(float(p_map[0]), 4),
+                "y": round(float(p_map[1]), 4),
+                "yaw": round(yaw_map, 4),
+                "yaw_deg": round(math.degrees(yaw_map), 1),
+            }
 
     # ------------------------------------------------------------------
     # 상위 서비스 콜백: /echo_trash/detect_trash
@@ -389,24 +457,41 @@ class EchoManipulationNode(Node):
         self, request: DetectTrash.Request, response: DetectTrash.Response
     ) -> DetectTrash.Response:
         q_obs = np.radians(self.cfg.motion.observe_joints_deg)
-        self._move_arm_waypoints([q_obs], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
+        # 1차: 문 앞 대각선 스캔(SCAN) → 미감지 시 2차: 근접 수직 관측(OBSERVE)
+        scan_poses = [np.radians(SCAN_JOINTS_DEG), q_obs]
+        dets = None
+        cloud = None
+        msg = ""
+        best_det = None
+        best_score = -1.0
 
-        dets, cloud, msg = self._trigger_perception()
+        for idx, q_scan in enumerate(scan_poses):
+            self._move_arm_waypoints([q_scan], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
+            time.sleep(self.cfg.camera.stop_settle_s)  # 정지 후 최신 프레임 안정화 대기
+
+            dets, cloud, msg = self._trigger_perception()
+            if dets is None or cloud is None:
+                self.get_logger().warn(f"[MANIP] detect_trash pose#{idx} perception 실패: {msg}")
+                continue
+
+            for d in dets.detections:
+                for r in d.results:
+                    if r.hypothesis.class_id == BAG_CLASS and r.hypothesis.score > best_score:
+                        best_score = float(r.hypothesis.score)
+                        best_det = d
+            if best_det is not None:
+                break
+
         if dets is None or cloud is None:
             response.detected = False
             response.message = json.dumps({"ok": False, "reason": msg}, ensure_ascii=False)
             return response
 
-        # 최고 신뢰도 trash_bag 선택
-        best_det = None
-        best_score = -1.0
-        for d in dets.detections:
-            for r in d.results:
-                if r.hypothesis.class_id == BAG_CLASS and r.hypothesis.score > best_score:
-                    best_score = float(r.hypothesis.score)
-                    best_det = d
-
         if best_det is None:
+            self.get_logger().info(
+                f"[MANIP] detect_trash room={request.room_number}: 미감지 "
+                f"(total_detections={len(dets.detections)})"
+            )
             response.detected = False
             response.message = json.dumps(
                 {"ok": True, "detected": False, "total_detections": len(dets.detections)},
@@ -443,6 +528,8 @@ class EchoManipulationNode(Node):
             meta["width_m"] = round(width_m, 4)
             meta["reachable"] = bool(plan.ok)
             if not plan.ok:
+                meta["plan"] = "reposition"
+                meta["plan_message"] = plan.reason
                 meta["reposition_reason"] = plan.reason
                 sugg = self._suggest_base_pose_in_map(center_base, yaw_rad)
                 if sugg is not None:
@@ -487,6 +574,7 @@ class EchoManipulationNode(Node):
             response.message = json.dumps(
                 {
                     "need_reposition": True,
+                    "use_yaw": True,
                     "reposition_reason": plan.reason,
                     "suggested_base_pose": sugg,
                 },
@@ -531,19 +619,11 @@ class EchoManipulationNode(Node):
             current_slide_m=slide_cmd,
         )
 
-        # 5) CARRY & DROP (슬롯별 트레이 투입 자세 이동 → 개방)
-        slot_idx = max(0, int(request.current_load_count)) % len(DROP_JOINTS_DEG)
-        q_drop = np.radians(DROP_JOINTS_DEG[slot_idx])
-        self._move_arm_waypoints(
-            [q_drop],
-            vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
-            maintain_force_n=FORCE_HOLD_MIN_N,
-            current_slide_m=slide_cmd,
-        )
-        self._send_gripper(0.0)
-        time.sleep(0.1)
+        # 5) CARRY & DROP (실시간 Tray TF 기반 슬롯 투입 IK → 폴백 시 고정 관절각)
+        slot_idx = max(0, int(request.current_load_count)) % len(TRAY_SLOTS_AL)
+        drop_mode, slide_cmd = self._execute_tray_drop(slot_idx, slide_cmd)
 
-        # 6) STOW (홈 자세 복귀)
+        # 6) STOW (관측/홈 복귀)
         self._stow_to_home()
 
         response.success = True
@@ -551,6 +631,7 @@ class EchoManipulationNode(Node):
             {
                 "ok": True,
                 "slot_idx": slot_idx,
+                "drop_mode": drop_mode,
                 "early_contact_stop": early_stop,
                 "width_m": round(width_m, 4),
                 "min_clearance_m": round(plan.min_clearance_m, 4),
@@ -559,6 +640,112 @@ class EchoManipulationNode(Node):
             ensure_ascii=False,
         )
         return response
+
+    def _execute_tray_drop(self, slot_idx: int, slide_cmd: float) -> Tuple[str, float]:
+        """Tray AMR 실시간 TF로 바구니 칸 투입 IK를 계산해 운반·투하 (TF 없을 시 고정 자세 폴백)."""
+        T_bt = self._lookup_tf(self.base_frame, self.tray_frame)
+        if T_bt is not None:
+            tray_fwd = T_bt[:2, 0] / max(1e-6, float(np.linalg.norm(T_bt[:2, 0])))
+            basket_c = T_bt[:2, 3] + tray_fwd * (-0.015)
+            to_arm = -basket_c / max(1e-6, float(np.linalg.norm(basket_c)))
+            to_left = np.array([-to_arm[1], to_arm[0]], dtype=np.float64)
+            a_off, l_off = TRAY_SLOTS_AL[slot_idx % len(TRAY_SLOTS_AL)]
+            drop_xy = basket_c + to_arm * a_off + to_left * l_off
+
+            q_cur = self._get_arm_q()
+            q_above, q_drop = None, None
+            for z_b in DROP_Z_W:
+                p_db = np.array([drop_xy[0], drop_xy[1], z_b], dtype=np.float64)
+                v_xy = np.array([p_db[0] - self.T_ba[0, 3], p_db[1] - self.T_ba[1, 3], 0.0])
+                rn = float(np.linalg.norm(v_xy))
+                out_d = (v_xy / rn) if rn > 1e-6 else np.array([0.0, -1.0, 0.0])
+                u_hz = np.array([-out_d[1], out_d[0], 0.0])
+                for pd in DROP_PITCH_DEG:
+                    pr = math.radians(pd)
+                    R_d = build_pitched_2fgp20_rotation(
+                        out_d * math.cos(pr) + np.array([0.0, 0.0, -math.sin(pr)]), u_hz
+                    )
+                    if R_d is None:
+                        continue
+                    T_drop = np.eye(4, dtype=np.float64)
+                    T_drop[:3, :3], T_drop[:3, 3] = R_d, p_db
+                    T_above = T_drop.copy()
+                    T_above[2, 3] += 0.14
+                    qa, _ = self.kin.solve_ik_tcp_multiseed(
+                        self.T_ba, T_above, q_cur, col_checker=self.col, min_floor_z_m=0.10, iters=80
+                    )
+                    if qa is None:
+                        continue
+                    qd, _ = self.kin.solve_ik_tcp_multiseed(
+                        self.T_ba, T_drop, qa, col_checker=self.col, min_floor_z_m=0.10, iters=80
+                    )
+                    if qd is not None:
+                        q_above, q_drop = qa, qd
+                        break
+                if q_drop is not None:
+                    break
+
+            if q_above is not None and q_drop is not None:
+                q_carry = q_above.copy()
+                q_carry[0] = float(q_cur[0])
+                _, _, slide_cmd = self._move_arm_waypoints(
+                    [q_carry, q_above, q_drop],
+                    vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
+                    maintain_force_n=FORCE_HOLD_MIN_N,
+                    current_slide_m=slide_cmd,
+                )
+                self._send_gripper(0.0)
+                time.sleep(0.25)
+                self._move_arm_waypoints([q_above, q_carry], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
+                return "tray_tf_ik", slide_cmd
+
+        # TF 미수신 또는 IK 실패 시 고정 안전 투하 자세 폴백
+        q_drop = np.radians(DROP_JOINTS_DEG[slot_idx % len(DROP_JOINTS_DEG)])
+        _, _, slide_cmd = self._move_arm_waypoints(
+            [q_drop],
+            vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
+            maintain_force_n=FORCE_HOLD_MIN_N,
+            current_slide_m=slide_cmd,
+        )
+        self._send_gripper(0.0)
+        time.sleep(0.2)
+        return "fixed_fallback", slide_cmd
+
+    # ------------------------------------------------------------------
+    # 상위 액션 콜백: /echo_trash/press_button
+    # ------------------------------------------------------------------
+    def _handle_press_button(self, goal_handle) -> PressButton.Result:
+        which = goal_handle.request.button
+        res = PressButton.Result()
+        fb = PressButton.Feedback()
+        cli = self._cli_press.get(which)
+        if cli is None or not cli.wait_for_service(timeout_sec=5.0):
+            goal_handle.abort()
+            res.success = False
+            res.message = f"sim press service unavailable ({SRV_SIM_PRESS_PREFIX}/{which})"
+            return res
+
+        fb.phase = f"pressing:{which}"
+        goal_handle.publish_feedback(fb)
+        fut = cli.call_async(Trigger.Request())
+        deadline = time.monotonic() + 90.0
+        while not fut.done() and time.monotonic() < deadline and rclpy.ok():
+            time.sleep(0.05)
+
+        if not fut.done():
+            goal_handle.abort()
+            res.success = False
+            res.message = f"press_button({which}) timeout"
+            return res
+
+        srv_resp = fut.result()
+        res.success = bool(srv_resp.success)
+        res.message = str(srv_resp.message)
+        if res.success:
+            goal_handle.succeed()
+        else:
+            goal_handle.abort()
+        return res
 
     # ------------------------------------------------------------------
     # 상위 서비스 콜백: /echo_trash/stow_arm

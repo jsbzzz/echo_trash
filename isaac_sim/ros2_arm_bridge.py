@@ -33,6 +33,51 @@ TOPIC_CONTACT_FORCES = "/arm_robot/gripper/contact_forces"
 TOPIC_ARM_TRAJ = "/arm_robot/arm_controller/joint_trajectory"
 TOPIC_GRIPPER_CMD = "/arm_robot/gripper_controller/commands"
 SRV_RESET_SCENE = "/sim/reset_scene"
+SRV_PRESS_PREFIX = "/sim/press_button"
+PRESS_BUTTONS: Tuple[str, ...] = ("hall_upper", "hall_lower", "car")
+
+WRIST_CAM_PRIM = (
+    "/World/arm_amr/m0609_2fgp20/Tool_2FGP20/Housing/realsense_d455/RSD455/"
+    "Camera_OmniVision_OV9782_Color"
+)
+FRAME_ARM_BASE = "arm_robot/base_link"
+FRAME_ARM_BASE_ALIAS = "arm_base_link"
+FRAME_WRIST_OPTICAL = "wrist_camera_color_optical_frame"
+
+# USD 카메라(+X 우, +Y 상, -Z 전방) -> ROS 광학 프레임(+X 우, +Y 하, +Z 전방)
+_R_USD_TO_OPTICAL = np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+
+
+def _rotmat_to_quat_xyzw(R: np.ndarray) -> Tuple[float, float, float, float]:
+    """3x3 회전 행렬 → 단위 쿼터니언 (x, y, z, w)."""
+    tr = float(R[0, 0] + R[1, 1] + R[2, 2])
+    if tr > 0.0:
+        s = 2.0 * np.sqrt(tr + 1.0)
+        w = 0.25 * s
+        x = (R[2, 1] - R[1, 2]) / s
+        y = (R[0, 2] - R[2, 0]) / s
+        z = (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = 2.0 * np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([x, y, z, w], dtype=np.float64)
+    q /= max(1e-12, float(np.linalg.norm(q)))
+    return float(q[0]), float(q[1]), float(q[2]), float(q[3])
 
 
 class _TrajectoryInterpolator:
@@ -119,15 +164,27 @@ class IsaacRos2ArmBridge:
         self._reset_req_ev = threading.Event()
         self._reset_done_ev = threading.Event()
         self._reset_result: Tuple[bool, str] = (True, "ok")
+        self._press_lock = threading.Lock()
+        self._press_req_btn: Optional[str] = None
+        self._press_done_ev = threading.Event()
+        self._press_result: Tuple[bool, str] = (True, "ok")
 
         if not rclpy.ok():
             rclpy.init()
+        from tf2_ros import TransformBroadcaster
+
         self._node = Node("isaac_ros2_arm_bridge")
+        self._tf_bcast = TransformBroadcaster(self._node)
         self._pub_js = self._node.create_publisher(JointState, TOPIC_JOINT_STATES, qos_profile_sensor_data)
         self._pub_force = self._node.create_publisher(Float64MultiArray, TOPIC_CONTACT_FORCES, qos_profile_sensor_data)
         self._node.create_subscription(JointTrajectory, TOPIC_ARM_TRAJ, self._on_trajectory, 10)
         self._node.create_subscription(Float64MultiArray, TOPIC_GRIPPER_CMD, self._on_gripper_cmd, 10)
         self._node.create_service(Trigger, SRV_RESET_SCENE, self._on_reset_scene)
+        for btn in PRESS_BUTTONS:
+            self._node.create_service(
+                Trigger, f"{SRV_PRESS_PREFIX}/{btn}",
+                lambda req, resp, b=btn: self._on_press_button(b, req, resp),
+            )
 
         self._spin_stop = threading.Event()
         self._spin_thread = threading.Thread(target=self._spin_loop, daemon=True)
@@ -204,12 +261,111 @@ class IsaacRos2ArmBridge:
             resp.message = "bridge state cleared (no scene reset callback registered)"
         return resp
 
+    def _on_press_button(self, which: str, _req, resp):
+        with self._press_lock:
+            self._press_req_btn = which
+            self._press_done_ev.clear()
+        if self._press_done_ev.wait(timeout=90.0):
+            resp.success, resp.message = self._press_result
+        else:
+            resp.success = False
+            resp.message = f"press_button({which}) timeout"
+        return resp
+
+    def _publish_wrist_and_base_tf(self, stamp) -> None:
+        """손목 카메라 광학 프레임 및 arm_base_link 별칭 TF 발행 (메인 스레드)."""
+        import omni.usd
+        from geometry_msgs.msg import TransformStamped
+        from pxr import UsdGeom
+
+        st = omni.usd.get_context().get_stage()
+        if st is None:
+            return
+        tfs = []
+
+        # 1) arm_robot/base_link -> arm_base_link (항등 별칭)
+        tf_alias = TransformStamped()
+        tf_alias.header.stamp = stamp
+        tf_alias.header.frame_id = FRAME_ARM_BASE
+        tf_alias.child_frame_id = FRAME_ARM_BASE_ALIAS
+        tf_alias.transform.rotation.w = 1.0
+        tfs.append(tf_alias)
+
+        # 2) arm_robot/base_link -> wrist_camera_color_optical_frame (실시간 관절 FK 반영)
+        p_arm = st.GetPrimAtPath(self._base_link_path)
+        p_cam = st.GetPrimAtPath(WRIST_CAM_PRIM)
+        if p_arm.IsValid() and p_cam.IsValid():
+            xc = UsdGeom.XformCache()
+            T_w_arm = np.array(xc.GetLocalToWorldTransform(p_arm), dtype=np.float64).T
+            T_w_cam_usd = np.array(xc.GetLocalToWorldTransform(p_cam), dtype=np.float64).T
+            T_w_cam_opt = T_w_cam_usd.copy()
+            T_w_cam_opt[:3, :3] = T_w_cam_usd[:3, :3] @ _R_USD_TO_OPTICAL
+            T_arm_cam = np.linalg.inv(T_w_arm) @ T_w_cam_opt
+            qx, qy, qz, qw = _rotmat_to_quat_xyzw(T_arm_cam[:3, :3])
+            tf_cam = TransformStamped()
+            tf_cam.header.stamp = stamp
+            tf_cam.header.frame_id = FRAME_ARM_BASE
+            tf_cam.child_frame_id = FRAME_WRIST_OPTICAL
+            tf_cam.transform.translation.x = float(T_arm_cam[0, 3])
+            tf_cam.transform.translation.y = float(T_arm_cam[1, 3])
+            tf_cam.transform.translation.z = float(T_arm_cam[2, 3])
+            tf_cam.transform.rotation.x = qx
+            tf_cam.transform.rotation.y = qy
+            tf_cam.transform.rotation.z = qz
+            tf_cam.transform.rotation.w = qw
+            tfs.append(tf_cam)
+
+        if tfs:
+            self._tf_bcast.sendTransform(tfs)
+
+    def _poll_elevator_press(self) -> None:
+        """메인 스레드에서 엘리베이터 버튼 누르기 요청 시작 및 완료 감지."""
+        import builtins
+
+        with self._press_lock:
+            btn = self._press_req_btn
+        if btn is None:
+            return
+        elev = getattr(builtins, "_elev_robot", None)
+        if elev is None:
+            self._press_result = (False, "elevator_robot not loaded in Isaac Sim")
+            with self._press_lock:
+                self._press_req_btn = None
+            self._press_done_ev.set()
+            return
+
+        state = getattr(builtins, "_elev_press", None)
+        if not isinstance(state, dict) or state.get("_bridge_btn") != btn:
+            try:
+                elev.press(btn)
+                st_cur = getattr(builtins, "_elev_press", {})
+                if isinstance(st_cur, dict):
+                    st_cur["_bridge_btn"] = btn
+            except Exception as exc:  # noqa: BLE001
+                self._press_result = (False, f"elev.press({btn}) error: {exc}")
+                with self._press_lock:
+                    self._press_req_btn = None
+                self._press_done_ev.set()
+            return
+
+        ph = state.get("phase") or ""
+        if ph == "done":
+            self._press_result = (True, f"{btn} pressed")
+            with self._press_lock:
+                self._press_req_btn = None
+            self._press_done_ev.set()
+        elif ph == "failed":
+            self._press_result = (False, f"{btn} failed: {state.get('msg')}")
+            with self._press_lock:
+                self._press_req_btn = None
+            self._press_done_ev.set()
+
     def step(self, dt: float) -> None:
-        """매 시뮬레이션 스텝(메인 스레드)에서 호출: 보간 목표 적용 + 상태/접촉력 ROS 2 발행."""
+        """매 시뮬레이션 스텝(메인 스레드)에서 호출: 보간 목표 적용 + 상태/접촉력/TF ROS 2 발행."""
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Float64MultiArray
 
-        # 0) 메인 스레드에서 안전하게 씬 리셋 처리
+        # 0) 메인 스레드에서 안전하게 씬 리셋 / 엘리베이터 버튼 처리
         if self._reset_req_ev.is_set():
             self._reset_req_ev.clear()
             try:
@@ -220,6 +376,8 @@ class IsaacRos2ArmBridge:
             finally:
                 self._reset_done_ev.set()
             return
+
+        self._poll_elevator_press()
 
         self._sim_time_s += float(dt)
         if self._art_view is None:
@@ -255,11 +413,14 @@ class IsaacRos2ArmBridge:
         self._last_pub_wall = now_wall
 
         q_all = self._art_view.get_dof_positions().reshape(-1)
+        now_stamp = self._node.get_clock().now().to_msg()
         js = JointState()
-        js.header.stamp = self._node.get_clock().now().to_msg()
+        js.header.stamp = now_stamp
         js.name = list(ARM_JOINTS) + list(GRIPPER_JOINTS)
         js.position = [float(q_all[i]) for i in self._arm_idx] + [float(q_all[i]) for i in self._grip_idx]
         self._pub_js.publish(js)
+
+        self._publish_wrist_and_base_tf(now_stamp)
 
         f_neg = float(np.linalg.norm(self._cv_neg.get_net_contact_forces(dt))) if self._cv_neg is not None else 0.0
         f_pos = float(np.linalg.norm(self._cv_pos.get_net_contact_forces(dt))) if self._cv_pos is not None else 0.0

@@ -72,11 +72,12 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _load_default_scene() -> None:
-    """기존 씬 초기화 스크립트(setup_scene / nav_spawn_bag / wrist_cam_ros)를 소켓 없이 인프로세스 실행."""
+    """기존 씬 초기화 스크립트(setup_scene / nav_spawn_bag / wrist_cam_ros / elevator_robot)를 소켓 없이 인프로세스 실행."""
     candidates = [
         REPO_ROOT / "assets/robot/mobile_manipulator/demo_bag_pick/setup_scene.py",
         REPO_ROOT / "assets/robot/mobile_manipulator/demo_bag_pick/nav_spawn_bag.py",
         REPO_ROOT / "assets/robot/mobile_manipulator/demo_bag_pick/wrist_cam_ros.py",
+        REPO_ROOT / "assets/robot/mobile_manipulator/demo_bag_pick/elevator_robot.py",
     ]
     for script in candidates:
         if script.is_file():
