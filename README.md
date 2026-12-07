@@ -410,7 +410,7 @@ source install/setup.bash
 | 패키지 / 구분 | 실행 명령어 | 사전 조건 / 주요 옵션 |
 |---|---|---|
 | **시뮬레이터 (표준 브리지)** | `~/isaacsim/python.sh isaac_sim/run_echo_trash_sim.py` | 내장 Python 3.11 ROS 2 브리지 자동 격리 (`--headless` 지원, `/sim/reset_scene` 제공, TCP `8226` 없음) |
-| **통합 런치** (`echo_trash_mission`) | `ros2 launch echo_trash_mission echo_trash.launch.py backend:=ros2` | 표준 모드 (`ui:=true`, `vision_model:=v3_yolo26n`, `doors:="2"`, `elevator:=false`; 기존 소켓/엘리베이터 포함은 `backend:=legacy`) |
+| **통합 런치** (`echo_trash_mission`) | `ros2 launch echo_trash_mission echo_trash.launch.py backend:=ros2` | 순수 ROS 2 모드 (`ui:=true`, `vision_model:=prod` *(기본 RF-DETR, YOLO 변경 시 `v3_yolo26n`)*, `doors:="2"`, `elevator:=false`; 기존 소켓/엘리베이터 포함은 `backend:=legacy`) |
 | **미션** (`echo_trash_mission`) | `ros2 run echo_trash_mission mission_runner` | Nav2 + 조작 + 인지 연동 (`--detect yolo --doors 2 --no-elevator`) |
 | **주행** (`echo_trash_navigation`) | `ros2 launch echo_trash_navigation nav2_dual.launch.py` | Isaac `/scan`, `/odom`, `/tf`, `/clock` 발행 중 (`rviz:=combined`) |
 | **주행 유틸** (`echo_trash_navigation`) | `ros2 run echo_trash_navigation go_to_bag` / `tray_follower` / `viz_nav_trajectory` | 단건 목표 이동 / 편대 추종 / 궤적 시각화 |
