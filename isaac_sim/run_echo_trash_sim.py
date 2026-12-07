@@ -135,10 +135,15 @@ def main() -> int:
         bridge.bind_physics_views()
         print("[run_echo_trash_sim] 시뮬레이션 및 표준 ROS 2 브리지 가동 완료 (Ctrl+C 종료)", flush=True)
 
+        import traceback
+
         while sim_app.is_running():
             sim_app.update()
             if timeline.is_playing():
-                bridge.step(dt=1.0 / 60.0)
+                try:
+                    bridge.step(dt=1.0 / 60.0)
+                except Exception:  # noqa: BLE001
+                    print("[run_echo_trash_sim] bridge.step 예외:\n" + traceback.format_exc(), flush=True)
     except KeyboardInterrupt:
         print("\n[run_echo_trash_sim] 사용자 종료 요청", flush=True)
     finally:

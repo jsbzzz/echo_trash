@@ -109,11 +109,15 @@ class IsaacRos2ArmBridge:
         self._art_view = None
         self._cv_neg = None
         self._cv_pos = None
+        self._idx0 = np.array([0], dtype=np.int32)
         self._arm_idx: Optional[np.ndarray] = None
         self._grip_idx: Optional[np.ndarray] = None
         self._grip_target: Optional[np.ndarray] = None
+        self._pending_lock = threading.Lock()
+        self._pending_traj: Optional[Tuple[List[float], List[np.ndarray]]] = None
         self._interp = _TrajectoryInterpolator()
-        self._reset_requested = threading.Event()
+        self._reset_req_ev = threading.Event()
+        self._reset_done_ev = threading.Event()
         self._reset_result: Tuple[bool, str] = (True, "ok")
 
         if not rclpy.ok():
@@ -164,6 +168,8 @@ class IsaacRos2ArmBridge:
         return q_all[self._arm_idx].astype(np.float64)
 
     def _on_trajectory(self, msg) -> None:
+        # 주의: 이 콜백은 _spin_thread에서 실행되므로 PhysX API(self._art_view)를 직접 호출하지 않고
+        # 큐에만 저장한 뒤 메인 스레드 step()에서 안전하게 적용합니다.
         if not msg.points:
             return
         name_map = {n: i for i, n in enumerate(msg.joint_names)}
@@ -172,45 +178,75 @@ class IsaacRos2ArmBridge:
         order = [name_map[j] for j in ARM_JOINTS]
         times = [float(p.time_from_start.sec) + float(p.time_from_start.nanosec) * 1e-9 for p in msg.points]
         pts = [np.array([p.positions[i] for i in order], dtype=np.float64) for p in msg.points]
-        q_cur = self._read_arm_positions()
-        if q_cur is None:
-            q_cur = pts[0]
-        self._interp.set_trajectory(q_cur, times, pts, self._sim_time_s)
+        with self._pending_lock:
+            self._pending_traj = (times, pts)
 
     def _on_gripper_cmd(self, msg) -> None:
         if len(msg.data) >= 2:
-            self._grip_target = np.array([float(msg.data[0]), float(msg.data[1])], dtype=np.float64)
+            with self._pending_lock:
+                self._grip_target = np.array([float(msg.data[0]), float(msg.data[1])], dtype=np.float64)
 
     def _on_reset_scene(self, _req, resp):
         self._interp.clear()
-        self._grip_target = None
+        with self._pending_lock:
+            self._pending_traj = None
+            self._grip_target = None
         if self._reset_cb is not None:
-            ok, message = self._reset_cb()
-            resp.success = bool(ok)
-            resp.message = str(message)
+            self._reset_done_ev.clear()
+            self._reset_req_ev.set()
+            if self._reset_done_ev.wait(timeout=30.0):
+                resp.success, resp.message = self._reset_result
+            else:
+                resp.success = False
+                resp.message = "scene reset timed out waiting for main thread"
         else:
             resp.success = True
             resp.message = "bridge state cleared (no scene reset callback registered)"
         return resp
 
     def step(self, dt: float) -> None:
-        """매 시뮬레이션 스텝에서 호출: 보간 목표 적용 + 상태/접촉력 ROS 2 발행."""
+        """매 시뮬레이션 스텝(메인 스레드)에서 호출: 보간 목표 적용 + 상태/접촉력 ROS 2 발행."""
         from sensor_msgs.msg import JointState
         from std_msgs.msg import Float64MultiArray
+
+        # 0) 메인 스레드에서 안전하게 씬 리셋 처리
+        if self._reset_req_ev.is_set():
+            self._reset_req_ev.clear()
+            try:
+                ok, message = self._reset_cb()
+                self._reset_result = (bool(ok), str(message))
+            except Exception as exc:  # noqa: BLE001
+                self._reset_result = (False, f"reset failed: {exc}")
+            finally:
+                self._reset_done_ev.set()
+            return
 
         self._sim_time_s += float(dt)
         if self._art_view is None:
             return
 
-        # 1) 보간된 팔·그리퍼 목표각 적용
+        # 1) 수신된 새 궤적을 메인 스레드에서 현재 관절각 기준으로 보간기 초기화
+        with self._pending_lock:
+            pending = self._pending_traj
+            self._pending_traj = None
+            grip_tgt = self._grip_target.copy() if self._grip_target is not None else None
+
+        if pending is not None:
+            times, pts = pending
+            q_cur = self._read_arm_positions()
+            if q_cur is None:
+                q_cur = pts[0]
+            self._interp.set_trajectory(q_cur, times, pts, self._sim_time_s)
+
+        # 2) 보간된 팔·그리퍼 목표각 적용 (PhysX ArticulationView 규격: (1, N) float32 + indices)
         q_arm_tgt = self._interp.sample(self._sim_time_s)
-        if q_arm_tgt is not None or self._grip_target is not None:
-            targets = self._art_view.get_dof_position_targets().reshape(-1).copy()
+        if q_arm_tgt is not None or grip_tgt is not None:
+            tg = self._art_view.get_dof_position_targets().reshape(1, -1).copy()
             if q_arm_tgt is not None and self._arm_idx is not None:
-                targets[self._arm_idx] = q_arm_tgt
-            if self._grip_target is not None and self._grip_idx is not None:
-                targets[self._grip_idx] = self._grip_target
-            self._art_view.set_dof_position_targets(targets.reshape(1, -1))
+                tg[0, self._arm_idx] = q_arm_tgt.astype(np.float32)
+            if grip_tgt is not None and self._grip_idx is not None:
+                tg[0, self._grip_idx] = grip_tgt.astype(np.float32)
+            self._art_view.set_dof_position_targets(tg, self._idx0)
 
         # 2) 상태·접촉력 주기 발행
         now_wall = time.monotonic()
