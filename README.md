@@ -10,7 +10,7 @@ NVIDIA Isaac Sim + ROS 2 기반 **아파트 방문 쓰레기 수거 2대 협업 
 | 목차 | |
 |---|---|
 | 프로젝트 소개 | [주요 기능](#주요-기능) · [시스템 설계](#시스템-설계) · [알고리즘 플로우차트](#알고리즘-플로우차트) · [개발 환경](#개발-환경) · [사용 장비](#사용-장비) |
-| 설치·실행 | [1. 필요한 것](#1-필요한-것) · [2. 설치 + 빌드 (의존성)](#2-처음-한-번-설치--빌드) · [3. 실행 순서](#3-실행-순서-터미널-2개) · [3-1. 모듈별 시험](#3-1-모듈별로-한-부분만-시험하기) · [4. 안 될 때](#4-안-될-때) |
+| 설치·실행 | [1. 필요한 것](#1-필요한-것) · [2. 설치 + 빌드 (의존성)](#2-처음-한-번-설치--빌드) · [3. 실행 순서](#3-실행-순서-터미널-2개) · [3-1. 모듈별 시험](#3-1-모듈별로-한-부분만-시험하기) · [3-2. 개별 노드 실행](#3-2-전체-패키지별-개별-노드런치-실행-치트시트) · [4. 안 될 때](#4-안-될-때) |
 
 ---
 
@@ -394,6 +394,40 @@ python3 isaac_sim/nav2_test/scene_prepare.py --pick vision_pick --detect truth  
 | 장면이 이미 떠 있음 | `setup:=false` |
 
 모듈별 전체 목록(팔 자세 바꾸기, 버튼 누르기, 덤프 배출, 파지만 등): [`docs/module_tests/README.md`](docs/module_tests/README.md)
+
+## 3-2. 전체 패키지별 개별 노드·런치 실행 치트시트
+
+**모든 ROS 2 터미널 공통 준비 (실행 전 필수):**
+```bash
+cd ~/workspace/echo_trash            # 저장소 루트 (PC 경로에 맞게)
+source scripts/echo_env.sh           # ROS_DOMAIN_ID, ISAAC_PATH, ECHO_YOLO_PY
+# 멀티 PC 유선 스위치망(10.10.0.x): source scripts/ros_net_env.sh
+# 단일 PC / 같은 Wi-Fi LAN: unset FASTRTPS_DEFAULT_PROFILES_FILE && export ROS_DOMAIN_ID=87
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+```
+
+| 패키지 / 구분 | 실행 명령어 | 사전 조건 / 주요 옵션 |
+|---|---|---|
+| **시뮬레이터 (표준 브리지)** | `~/isaacsim/python.sh isaac_sim/run_echo_trash_sim.py` | 내장 Python 3.11 ROS 2 브리지 자동 격리 (`--headless` 지원, `/sim/reset_scene` 제공, TCP `8226` 없음) |
+| **통합 런치** (`echo_trash_mission`) | `ros2 launch echo_trash_mission echo_trash.launch.py backend:=ros2` | 표준 모드 (`ui:=true`, `vision_model:=v3_yolo26n`, `doors:="2"`, `elevator:=false`; 기존 소켓/엘리베이터 포함은 `backend:=legacy`) |
+| **미션** (`echo_trash_mission`) | `ros2 run echo_trash_mission mission_runner` | Nav2 + 조작 + 인지 연동 (`--detect yolo --doors 2 --no-elevator`) |
+| **주행** (`echo_trash_navigation`) | `ros2 launch echo_trash_navigation nav2_dual.launch.py` | Isaac `/scan`, `/odom`, `/tf`, `/clock` 발행 중 (`rviz:=combined`) |
+| **주행 유틸** (`echo_trash_navigation`) | `ros2 run echo_trash_navigation go_to_bag` / `tray_follower` / `viz_nav_trajectory` | 단건 목표 이동 / 편대 추종 / 궤적 시각화 |
+| **인지** (`echo_trash_perception`) | `ros2 run echo_trash_perception perception_node --ros-args -p model:=prod` | `v3_yolo26n` 지정 가능, GPU 없으면 자동 CPU 폴백, 압축 구독 `-p use_compressed_rgb:=true`, 시뮬 시 `-p use_sim_time:=true` |
+| **조작** (`echo_trash_manipulation`) | `ros2 run echo_trash_manipulation manipulation_node --ros-args -p use_sim_time:=true` | 외부 표준 ROS 2 조작 노드 (TCP `8226` 없음; 레거시 `isaac_sim_adapter` 병존) |
+| **호출 UI** (`echo_trash_ui`) | `ros2 run echo_trash_ui call_button_ui` | GUI 환경(`python3-tk` 필요, `--raw` 옵션) |
+| **테스트 도구** (`echo_trash_tools`) | `ros2 run echo_trash_tools webcam_publisher --ros-args -r __ns:=/arm_robot/wrist_camera` | 웹캠(`/dev/video0`) 또는 `-p image_path:=<경로>`로 Raw·Compressed·Depth·CameraInfo·TF 동시 발행 |
+| **오프라인 검증** (`pytest`) | `unset FASTRTPS_DEFAULT_PROFILES_FILE && pytest -v $(find src -path '*/test/test_*.py' ! -name 'test_copyright.py' ! -name 'test_flake8.py' ! -name 'test_pep257.py' \| sort)` | Isaac Sim·GPU 없이 7개 패키지 전체 23개 단위·`rclpy` Mock E2E 테스트 검증 |
+
+**자주 쓰는 수동 확인 서비스/토픽:**
+```bash
+ros2 service call /echo_trash/perception/trigger std_srvs/srv/Trigger "{}"     # 인지 1회 추론 트리거
+ros2 topic echo /echo_trash/detections_3d --once                                # 3D 탐지 결과 1건 확인
+ros2 service call /echo_trash/detect_trash common_interfaces/srv/DetectTrash "{room_number: 2, target_frame: map}"
+ros2 service call /echo_trash/stow_arm std_srvs/srv/Trigger "{}"               # 로봇팔 홈 자세 복귀
+ros2 service call /sim/reset_scene std_srvs/srv/Trigger "{}"                   # Isaac Sim 씬 리셋
+```
 
 ## 4. 안 될 때
 
