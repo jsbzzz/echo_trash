@@ -25,13 +25,13 @@ fi
 "${VENV}/bin/pip" install --upgrade pip
 "${VENV}/bin/pip" install -r "${ROOT}/requirements-perception.txt"
 
-echo "[3/3] ROS 2 패키지 빌드 (저장소 루트, 인식 venv 활성화 상태로 shebang 고정)"
+echo "[3/3] ROS 2 패키지 빌드 (저장소 루트, 인식 venv 파이썬으로 colcon 실행)"
 cd "${ROOT}"
 set +u
 source /opt/ros/jazzy/setup.bash
 source "${VENV}/bin/activate"
 set -u
-colcon build --symlink-install
+"${VENV}/bin/python" /usr/bin/colcon build --symlink-install
 
 echo
 echo "설치 완료. 실행 방법은 README.md '빠른 실행' 참고."

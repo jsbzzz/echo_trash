@@ -293,8 +293,8 @@ python3 -m venv --system-site-packages ~/venvs/yolo     # 시스템 ROS 2 의 rc
 **③ ROS 2 워크스페이스 빌드 (저장소 루트)**
 ```bash
 source /opt/ros/jazzy/setup.bash
-source ~/venvs/yolo/bin/activate      # ros2 run perception_node 가 venv 파이썬을 쓰도록 고정
-colcon build --symlink-install
+source ~/venvs/yolo/bin/activate
+python3 /usr/bin/colcon build --symlink-install   # /usr/bin/colcon 이 시스템 Python 으로 고정되는 것을 방지하고 venv Python 으로 빌드
 ```
 
 Isaac Sim 쪽 Python 패키지는 Isaac Sim 5.1 에 들어 있는 것만 씁니다 (따로 설치 없음).
