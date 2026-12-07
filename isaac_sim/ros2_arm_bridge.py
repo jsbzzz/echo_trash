@@ -272,6 +272,22 @@ class IsaacRos2ArmBridge:
             resp.message = f"press_button({which}) timeout"
         return resp
 
+    def _get_sim_time_msg(self):
+        """OmniGraph `/clock`과 동일한 시뮬레이션 타임스탬프 반환 (wall-clock과 섞여 TF_OLD_DATA 방지)."""
+        from builtin_interfaces.msg import Time as TimeMsg
+        try:
+            import omni.timeline
+            t_s = float(omni.timeline.get_timeline_interface().get_current_time())
+        except Exception:  # noqa: BLE001
+            t_s = float(self._sim_time_s)
+        t_s = max(0.0, t_s)
+        sec = int(t_s)
+        nsec = int(round((t_s - sec) * 1e9))
+        if nsec >= 1_000_000_000:
+            sec += 1
+            nsec -= 1_000_000_000
+        return TimeMsg(sec=sec, nanosec=nsec)
+
     def _publish_wrist_and_base_tf(self, stamp) -> None:
         """손목 카메라 광학 프레임 및 arm_base_link 별칭 TF 발행 (메인 스레드)."""
         import omni.usd
@@ -413,7 +429,7 @@ class IsaacRos2ArmBridge:
         self._last_pub_wall = now_wall
 
         q_all = self._art_view.get_dof_positions().reshape(-1)
-        now_stamp = self._node.get_clock().now().to_msg()
+        now_stamp = self._get_sim_time_msg()
         js = JointState()
         js.header.stamp = now_stamp
         js.name = list(ARM_JOINTS) + list(GRIPPER_JOINTS)
