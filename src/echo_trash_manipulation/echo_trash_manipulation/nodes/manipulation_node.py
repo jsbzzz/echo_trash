@@ -272,9 +272,9 @@ class EchoManipulationNode(Node):
 
     @staticmethod
     def _unwrap_to_nearest(q_tgt: np.ndarray, q_ref: np.ndarray) -> np.ndarray:
-        """1축·6축 ±2pi 최단 경로 정규화 (+180° <-> -180° 360° 헛돌기 방지)."""
+        """1·4·6축 ±2pi 최단 경로 정규화 (360° 헛돌기 및 wrist-flip 방지)."""
         out = np.asarray(q_tgt, dtype=np.float64).copy()
-        for j in (0, 5):
+        for j in (0, 3, 5):
             cands = [out[j] + k * 2.0 * math.pi for k in (-1, 0, 1)]
             valid = [a for a in cands if abs(a) <= 2.0 * math.pi]
             if valid:
@@ -305,8 +305,9 @@ class EchoManipulationNode(Node):
             norm_wps.append(q_n)
             ref = q_n
 
+        seg_min = 0.04 if len(norm_wps) > 2 else 0.15
         traj = build_joint_trajectory_msg(
-            DEFAULT_ARM_JOINTS, norm_wps, vmax_rad_s=vmax_rad_s, q_start=q_start
+            DEFAULT_ARM_JOINTS, norm_wps, vmax_rad_s=vmax_rad_s, q_start=q_start, min_seg_s=seg_min
         )
         self._pub_traj.publish(traj)
 
@@ -621,11 +622,9 @@ class EchoManipulationNode(Node):
 
         # 5) CARRY & DROP (실시간 Tray TF 기반 슬롯 투입 IK → 폴백 시 고정 관절각)
         slot_idx = max(0, int(request.current_load_count)) % len(TRAY_SLOTS_AL)
-        drop_mode, slide_cmd = self._execute_tray_drop(slot_idx, slide_cmd)
+        drop_mode, slide_cmd = self._execute_tray_drop(slot_idx, slide_cmd, q_obs)
 
-        # 6) STOW (관측/홈 복귀)
-        self._stow_to_home()
-
+        # 6) ADR-11: 파지 직후에는 홈 복귀 생략(q_obs 유지 → 같은 문 재스캔 대응; 출발 전 /stow_arm 에서 1회 접기)
         response.success = True
         response.message = json.dumps(
             {
@@ -641,8 +640,10 @@ class EchoManipulationNode(Node):
         )
         return response
 
-    def _execute_tray_drop(self, slot_idx: int, slide_cmd: float) -> Tuple[str, float]:
-        """Tray AMR 실시간 TF로 바구니 칸 투입 IK를 계산해 운반·투하 (TF 없을 시 고정 자세 폴백)."""
+    def _execute_tray_drop(
+        self, slot_idx: int, slide_cmd: float, q_obs: np.ndarray
+    ) -> Tuple[str, float]:
+        """Tray AMR 실시간 TF로 바구니 칸 투입 IK를 계산해 구간별 순차 운반·투하 (TF 없을 시 폴백)."""
         T_bt = self._lookup_tf(self.base_frame, self.tray_frame)
         if T_bt is not None:
             tray_fwd = T_bt[:2, 0] / max(1e-6, float(np.linalg.norm(T_bt[:2, 0])))
@@ -686,17 +687,31 @@ class EchoManipulationNode(Node):
                     break
 
             if q_above is not None and q_drop is not None:
+                # isaac_pick_job.py와 동일: 구간별 순차 이동 (j1 유지 상승 → 바구니 상공 회전 → 투입 하강)
                 q_carry = q_above.copy()
                 q_carry[0] = float(q_cur[0])
+                q_above_s = q_above.copy()
+                q_above_s[0] = q_carry[0] + float((q_above[0] - q_carry[0] + math.pi) % (2.0 * math.pi) - math.pi)
+                q_drop_s = q_drop.copy()
+                q_drop_s[0] = q_above_s[0] + float((q_drop[0] - q_above[0] + math.pi) % (2.0 * math.pi) - math.pi)
+
                 _, _, slide_cmd = self._move_arm_waypoints(
-                    [q_carry, q_above, q_drop],
-                    vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
-                    maintain_force_n=FORCE_HOLD_MIN_N,
-                    current_slide_m=slide_cmd,
+                    [q_carry], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
+                    maintain_force_n=FORCE_HOLD_MIN_N, current_slide_m=slide_cmd,
+                )
+                _, _, slide_cmd = self._move_arm_waypoints(
+                    [q_above_s], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
+                    maintain_force_n=FORCE_HOLD_MIN_N, current_slide_m=slide_cmd,
+                )
+                _, _, slide_cmd = self._move_arm_waypoints(
+                    [q_drop_s], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s,
+                    maintain_force_n=FORCE_HOLD_MIN_N, current_slide_m=slide_cmd,
                 )
                 self._send_gripper(0.0)
                 time.sleep(0.25)
-                self._move_arm_waypoints([q_above, q_carry], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
+                self._move_arm_waypoints([q_above_s], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
+                self._move_arm_waypoints([q_carry], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
+                self._move_arm_waypoints([q_obs], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
                 return "tray_tf_ik", slide_cmd
 
         # TF 미수신 또는 IK 실패 시 고정 안전 투하 자세 폴백
@@ -709,6 +724,7 @@ class EchoManipulationNode(Node):
         )
         self._send_gripper(0.0)
         time.sleep(0.2)
+        self._move_arm_waypoints([q_obs], vmax_rad_s=self.cfg.motion.joint_vmax_rad_s)
         return "fixed_fallback", slide_cmd
 
     # ------------------------------------------------------------------

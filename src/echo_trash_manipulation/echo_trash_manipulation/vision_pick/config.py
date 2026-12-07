@@ -148,8 +148,8 @@ class MotionConfig:
 
     # M0609 inline_gripper + D455(pitch +10°): j2 + j3 + j5 = 170° -> 완벽 수직 하향(Optical +Z = [0,0,-1])
     # (0, 5, 75, 0, 90, -180): 카메라 높이 ~0.95m -> 봉투(0.34m) 꼭대기까지 ~0.61m > 0.52m(D455 Min-Z)
-    observe_joints_deg: Tuple[float, ...] = (0.0, 5.0, 75.0, 0.0, 90.0, -180.0)
-    home_joints_deg: Tuple[float, ...] = (0.0, -40.0, 130.0, 0.0, 90.0, 0.0)
+    observe_joints_deg: Tuple[float, ...] = (0.0, 5.0, 75.0, 0.0, 90.0, 180.0)
+    home_joints_deg: Tuple[float, ...] = (0.0, -55.0, 135.0, 0.0, 10.0, 180.0)
     pre_grasp_offset_z_m: float = 0.14         # 물체 상방 +0.12~0.15m
     lift_offset_z_m: float = 0.30
     retreat_offset_z_m: float = 0.15           # SAFE_RETREAT 수직 상승 높이
